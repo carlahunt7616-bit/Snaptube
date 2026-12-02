@@ -6,7 +6,7 @@ on:
 
 jobs:
   build-release:
-    name: Assemble Release APK & AAB
+    name: Assemble Compact Release APK & AAB
     runs-on: ubuntu-latest
 
     steps:
@@ -64,33 +64,53 @@ jobs:
             echo "SIGNING_MODE=Temporary CI Keystore (Configure GitHub Secrets for Play Store release)" >> "$GITHUB_ENV"
           fi
 
-      - name: Build R8-Optimized Release APK & AAB
-        run: gradle :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+      - name: Build Compact arm64-v8a Release APK (Modern Phones)
+        run: |
+          mkdir -p dist
+          gradle :app:assembleRelease -Psnaptube.abis=arm64-v8a --no-daemon --stacktrace
+          cp app/build/outputs/apk/release/app-release.apk dist/SnapTube-arm64-v8a.apk
+
+      - name: Build Compact armeabi-v7a Release APK (Older 32-bit Phones)
+        run: |
+          gradle :app:assembleRelease -Psnaptube.abis=armeabi-v7a --no-daemon --stacktrace
+          cp app/build/outputs/apk/release/app-release.apk dist/SnapTube-armeabi-v7a.apk
+
+      - name: Build Release AAB (Google Play Store)
+        run: |
+          gradle :app:bundleRelease -Psnaptube.abis=arm64-v8a,armeabi-v7a --no-daemon --stacktrace
+          cp app/build/outputs/bundle/release/app-release.aab dist/SnapTube-release.aab
 
       - name: Report Artifact Sizes
         run: |
-          APK_PATH="app/build/outputs/apk/release/app-release.apk"
-          AAB_PATH="app/build/outputs/bundle/release/app-release.aab"
-          APK_SIZE=$(du -h "$APK_PATH" | cut -f1)
-          AAB_SIZE=$(du -h "$AAB_PATH" | cut -f1)
+          ARM64_SIZE=$(du -h dist/SnapTube-arm64-v8a.apk | cut -f1)
+          ARM32_SIZE=$(du -h dist/SnapTube-armeabi-v7a.apk | cut -f1)
+          AAB_SIZE=$(du -h dist/SnapTube-release.aab | cut -f1)
           {
             echo "## SnapTube Release Build Summary"
             echo "- **Signing Mode:** ${SIGNING_MODE}"
-            echo "- **Release APK Size:** \`${APK_SIZE}\`"
-            echo "- **Release AAB Size:** \`${AAB_SIZE}\`"
+            echo "- **SnapTube-arm64-v8a.apk (Modern Android Phones):** \`${ARM64_SIZE}\`"
+            echo "- **SnapTube-armeabi-v7a.apk (Older 32-bit Phones):** \`${ARM32_SIZE}\`"
+            echo "- **SnapTube-release.aab (Play Store Bundle):** \`${AAB_SIZE}\`"
           } >> "$GITHUB_STEP_SUMMARY"
-          ls -lh "$APK_PATH" "$AAB_PATH"
+          ls -lh dist/
 
-      - name: Upload Release APK Artifact
+      - name: Upload SnapTube arm64-v8a APK
         uses: actions/upload-artifact@v4
         with:
-          name: SnapTube-Release-APK
-          path: app/build/outputs/apk/release/app-release.apk
+          name: SnapTube-arm64-v8a-APK
+          path: dist/SnapTube-arm64-v8a.apk
+          if-no-files-found: error
+
+      - name: Upload SnapTube armeabi-v7a APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnapTube-armeabi-v7a-APK
+          path: dist/SnapTube-armeabi-v7a.apk
           if-no-files-found: error
 
       - name: Upload Release AAB Artifact
         uses: actions/upload-artifact@v4
         with:
           name: SnapTube-Release-AAB
-          path: app/build/outputs/bundle/release/app-release.aab
+          path: dist/SnapTube-release.aab
           if-no-files-found: error

@@ -46,6 +46,14 @@ android {
       isMinifyEnabled = true
       isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      val releaseAbis = (project.findProperty("snaptube.abis") as String?)
+        ?.split(",")
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?: listOf("arm64-v8a")
+      ndk {
+        abiFilters.addAll(releaseAbis)
+      }
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("release")
@@ -72,6 +80,15 @@ android {
   packaging {
     jniLibs {
       useLegacyPackaging = true
+    }
+    resources {
+      excludes += setOf(
+        "META-INF/DEPENDENCIES",
+        "META-INF/LICENSE*",
+        "META-INF/NOTICE*",
+        "META-INF/*.version",
+        "DebugProbesKt.bin"
+      )
     }
   }
 }
@@ -134,7 +151,7 @@ dependencies {
   implementation(libs.play.app.update.ktx)
   implementation(libs.play.review.ktx)
   implementation(libs.youtubedl.library)
-  implementation(libs.youtubedl.ffmpeg)
+  // implementation(libs.youtubedl.ffmpeg) // Replaced with zero-size native Android MediaMuxer to keep APK ~24 MB
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

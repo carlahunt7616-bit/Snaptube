@@ -270,34 +270,6 @@ class DownloadEngine(
         }
 
         val tempDir = storageManager.getYtDlpTempDir(task.id)
-        val outputTemplate = File(tempDir, "media.%(ext)s").absolutePath
-        val processId = "snaptube_task_${task.id}"
-        activeYtDlpProcessIds[task.id] = processId
-
-        val request = YoutubeDLRequest(task.sourceUrl).apply {
-            addOption("--no-playlist")
-            addOption("--no-mtime")
-            addOption("--continue")
-            addOption("--newline")
-            addOption("--socket-timeout", "20")
-            addOption("-o", outputTemplate)
-
-            if (task.mediaTypeEnum == MediaType.AUDIO) {
-                addOption("-f", task.extractorFormatId ?: "bestaudio/best")
-                addOption("-x")
-                if (task.formatExt.equals("mp3", ignoreCase = true)) {
-                    addOption("--audio-format", "mp3")
-                    val kbps = (task.audioBitrateKbps ?: 128).coerceIn(64, 320)
-                    addOption("--audio-quality", "${kbps}K")
-                } else {
-                    addOption("--audio-format", "m4a")
-                }
-            } else {
-                addOption("-f", task.extractorFormatId ?: "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best")
-                addOption("--merge-output-format", "mp4")
-            }
-        }
-
         val initialTotal = task.totalBytes.takeIf { it > 0L } ?: -1L
         downloadRepository.updateProgress(
             id = task.id,
@@ -311,67 +283,77 @@ class DownloadEngine(
         activeTaskSnapshots[task.id] = task.copy(status = DownloadStatus.DOWNLOADING.key)
         refreshServiceNotification()
 
-        val lastEmitMs = AtomicLong(0L)
-        val knownTotalBytes = AtomicLong(initialTotal)
-        val lastSpeedBytes = AtomicLong(0L)
+        val rawSelector = task.extractorFormatId.orEmpty()
+        val producedFile: File = if (rawSelector.startsWith(YtDlpManager.MUX_PREFIX)) {
+            val payload = rawSelector.removePrefix(YtDlpManager.MUX_PREFIX)
+            val parts = payload.split(YtDlpManager.MUX_SEPARATOR, limit = 2)
+            val videoSelector = parts.getOrNull(0).orEmpty().ifBlank { "bestvideo[ext=mp4]/bestvideo" }
+            val audioSelector = parts.getOrNull(1).orEmpty().ifBlank { "bestaudio[ext=m4a]/bestaudio" }
 
-        YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
-            if (pausedFlags[task.id] == true || canceledFlags[task.id] == true) {
-                return@execute
-            }
-            val now = System.currentTimeMillis()
-            val parsedSize = parseSizeFromYtDlpLine(line)
-            if (parsedSize > 0L) {
-                knownTotalBytes.set(parsedSize)
-            }
-            val parsedSpeed = parseSpeedFromYtDlpLine(line)
-            if (parsedSpeed > 0L) {
-                lastSpeedBytes.set(parsedSpeed)
-            }
+            // Stage 1: Download video track (0% -> 82%)
+            runSingleYtDlpStage(
+                task = task,
+                formatSelector = videoSelector,
+                outputTemplate = File(tempDir, "video_track.%(ext)s").absolutePath,
+                processId = "snaptube_task_${task.id}_v",
+                progressBase = 0f,
+                progressWeight = 0.82f,
+                overallTotalBytes = initialTotal
+            )
+            val videoFile = findCompletedYtDlpOutput(tempDir, prefix = "video_track", preferredExt = task.formatExt)
+                ?: throw IOException("Video stream could not be located after download")
 
-            if (now - lastEmitMs.get() >= PROGRESS_THROTTLE_MS || progress >= 99.5f) {
-                lastEmitMs.set(now)
-                val pct = progress.coerceIn(0f, 100f)
-                val effectiveTotal = knownTotalBytes.get().let { if (it > 0L) it else 100L }
-                val effectiveDownloaded = if (knownTotalBytes.get() > 0L) {
-                    ((pct / 100.0) * effectiveTotal).toLong().coerceIn(0L, effectiveTotal)
-                } else {
-                    pct.toLong()
-                }
-                val speed = lastSpeedBytes.get()
-                val eta = etaInSeconds.takeIf { it >= 0L } ?: -1L
+            // If fallback stream already includes audio, skip audio stage & muxing
+            if (NativeMediaMuxer.hasAudioTrack(videoFile)) {
+                videoFile
+            } else {
+                // Stage 2: Download audio track (82% -> 96%)
+                runSingleYtDlpStage(
+                    task = task,
+                    formatSelector = audioSelector,
+                    outputTemplate = File(tempDir, "audio_track.%(ext)s").absolutePath,
+                    processId = "snaptube_task_${task.id}_a",
+                    progressBase = 82f,
+                    progressWeight = 0.14f,
+                    overallTotalBytes = initialTotal
+                )
+                val audioFile = findCompletedYtDlpOutput(tempDir, prefix = "audio_track", preferredExt = "m4a")
+                    ?: throw IOException("Audio stream could not be located after download")
 
-                val snapshot = task.copy(
-                    downloadedBytes = effectiveDownloaded,
+                // Stage 3: Fast native lossless Android MediaMuxer merge (96% -> 100%)
+                val effectiveTotal = initialTotal.takeIf { it > 0L } ?: (videoFile.length() + audioFile.length())
+                downloadRepository.updateProgress(
+                    id = task.id,
+                    downloadedBytes = (effectiveTotal * 97L) / 100L,
                     totalBytes = effectiveTotal,
-                    speedBytesPerSec = speed,
-                    etaSeconds = eta,
+                    speedBytesPerSec = 0L,
+                    etaSeconds = 1L,
                     status = DownloadStatus.DOWNLOADING.key,
                     supportsResume = true
                 )
-                activeTaskSnapshots[task.id] = snapshot
-                refreshServiceNotification()
-
-                scope.launch {
-                    downloadRepository.updateProgress(
-                        id = task.id,
-                        downloadedBytes = effectiveDownloaded,
-                        totalBytes = effectiveTotal,
-                        speedBytesPerSec = speed,
-                        etaSeconds = eta,
-                        status = DownloadStatus.DOWNLOADING.key,
-                        supportsResume = true
-                    )
-                }
+                NativeMediaMuxer.mux(videoFile, audioFile, tempDir)
             }
+        } else {
+            val singleSelector = rawSelector.ifBlank {
+                if (task.mediaTypeEnum == MediaType.AUDIO) "bestaudio[ext=m4a]/bestaudio/best"
+                else "best[ext=mp4]/best"
+            }
+            runSingleYtDlpStage(
+                task = task,
+                formatSelector = singleSelector,
+                outputTemplate = File(tempDir, "media.%(ext)s").absolutePath,
+                processId = "snaptube_task_${task.id}",
+                progressBase = 0f,
+                progressWeight = 1.0f,
+                overallTotalBytes = initialTotal
+            )
+            findCompletedYtDlpOutput(tempDir, prefix = "media", preferredExt = task.formatExt)
+                ?: throw IOException("Downloaded file could not be located after processing")
         }
 
         if (pausedFlags[task.id] == true || canceledFlags[task.id] == true) {
             throw CancellationException("Download paused or canceled")
         }
-
-        val producedFile = findCompletedYtDlpOutput(tempDir, task.formatExt)
-            ?: throw IOException("Downloaded file could not be located after processing")
 
         val actualExt = producedFile.extension.lowercase().ifBlank { task.formatExt }
         val actualFormat = MediaFormat.fromExtension(actualExt)
@@ -411,10 +393,95 @@ class DownloadEngine(
         }
     }
 
-    private fun findCompletedYtDlpOutput(tempDir: File, preferredExt: String): File? {
+    private fun runSingleYtDlpStage(
+        task: DownloadTaskEntity,
+        formatSelector: String,
+        outputTemplate: String,
+        processId: String,
+        progressBase: Float,
+        progressWeight: Float,
+        overallTotalBytes: Long
+    ) {
+        activeYtDlpProcessIds[task.id] = processId
+        val request = YoutubeDLRequest(task.sourceUrl).apply {
+            addOption("--no-playlist")
+            addOption("--no-mtime")
+            addOption("--continue")
+            addOption("--newline")
+            addOption("--socket-timeout", "20")
+            addOption("-f", formatSelector)
+            addOption("-o", outputTemplate)
+        }
+
+        val lastEmitMs = AtomicLong(0L)
+        val knownTotalBytes = AtomicLong(overallTotalBytes)
+        val lastSpeedBytes = AtomicLong(0L)
+
+        YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+            if (pausedFlags[task.id] == true || canceledFlags[task.id] == true) {
+                return@execute
+            }
+            val now = System.currentTimeMillis()
+            if (progressWeight >= 0.99f) {
+                val parsedSize = parseSizeFromYtDlpLine(line)
+                if (parsedSize > 0L) knownTotalBytes.set(parsedSize)
+            } else if (knownTotalBytes.get() <= 0L) {
+                val parsedSize = parseSizeFromYtDlpLine(line)
+                if (parsedSize > 0L) knownTotalBytes.set(parsedSize)
+            }
+            val parsedSpeed = parseSpeedFromYtDlpLine(line)
+            if (parsedSpeed > 0L) {
+                lastSpeedBytes.set(parsedSpeed)
+            }
+
+            if (now - lastEmitMs.get() >= PROGRESS_THROTTLE_MS || progress >= 99.5f) {
+                lastEmitMs.set(now)
+                val stagePct = progress.coerceIn(0f, 100f)
+                val overallPct = (progressBase + (stagePct * progressWeight)).coerceIn(0f, 99f)
+                val effectiveTotal = knownTotalBytes.get().let { if (it > 0L) it else 100L }
+                val effectiveDownloaded = if (knownTotalBytes.get() > 0L) {
+                    ((overallPct / 100.0) * effectiveTotal).toLong().coerceIn(0L, effectiveTotal)
+                } else {
+                    overallPct.toLong()
+                }
+                val speed = lastSpeedBytes.get()
+                val eta = etaInSeconds.takeIf { it >= 0L } ?: -1L
+
+                val snapshot = task.copy(
+                    downloadedBytes = effectiveDownloaded,
+                    totalBytes = effectiveTotal,
+                    speedBytesPerSec = speed,
+                    etaSeconds = eta,
+                    status = DownloadStatus.DOWNLOADING.key,
+                    supportsResume = true
+                )
+                activeTaskSnapshots[task.id] = snapshot
+                refreshServiceNotification()
+
+                scope.launch {
+                    downloadRepository.updateProgress(
+                        id = task.id,
+                        downloadedBytes = effectiveDownloaded,
+                        totalBytes = effectiveTotal,
+                        speedBytesPerSec = speed,
+                        etaSeconds = eta,
+                        status = DownloadStatus.DOWNLOADING.key,
+                        supportsResume = true
+                    )
+                }
+            }
+        }
+
+        if (pausedFlags[task.id] == true || canceledFlags[task.id] == true) {
+            throw CancellationException("Download paused or canceled")
+        }
+    }
+
+    private fun findCompletedYtDlpOutput(tempDir: File, prefix: String, preferredExt: String): File? {
         val files = tempDir.listFiles()?.filter { file ->
             file.isFile &&
                 file.length() > 0L &&
+                file.name.startsWith(prefix) &&
                 !file.name.endsWith(".part", ignoreCase = true) &&
                 !file.name.endsWith(".ytdl", ignoreCase = true) &&
                 !file.name.endsWith(".temp", ignoreCase = true)

@@ -7,7 +7,6 @@ import com.example.data.model.MediaFormat
 import com.example.data.model.MediaOption
 import com.example.data.model.MediaType
 import com.example.data.model.PlatformType
-import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.mapper.VideoFormat
@@ -19,16 +18,15 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 
 /**
- * Manages thread-safe lazy initialization of bundled yt-dlp + FFmpeg native engines
- * and parses VideoInfo streams into clean, playable Music & Video download options.
+ * Manages thread-safe lazy initialization of bundled yt-dlp native engine
+ * and maps VideoInfo streams into clean, playable Music & Video download options.
+ * Uses Android's built-in MediaMuxer for zero-overhead HD video + audio merging.
  */
 class YtDlpManager(private val context: Context) {
 
     private val initMutex = Mutex()
     @Volatile
     private var ytDlpReady = false
-    @Volatile
-    private var ffmpegReady = false
 
     suspend fun ensureInitialized(): Boolean = withContext(Dispatchers.IO) {
         if (ytDlpReady) return@withContext true
@@ -42,20 +40,10 @@ class YtDlpManager(private val context: Context) {
                 Log.e(TAG, "YoutubeDL init failed", err)
             }.getOrDefault(false)
 
-            val ffOk = runCatching {
-                FFmpeg.getInstance().init(appCtx)
-                true
-            }.onFailure { err ->
-                Log.w(TAG, "FFmpeg init failed (single-stream downloads still work)", err)
-            }.getOrDefault(false)
-
             ytDlpReady = dlOk
-            ffmpegReady = ffOk
             dlOk
         }
     }
-
-    fun isFfmpegReady(): Boolean = ffmpegReady
 
     suspend fun extractMedia(
         url: String,
@@ -89,84 +77,78 @@ class YtDlpManager(private val context: Context) {
         val durationLabel = formatDuration(durationSec)
 
         val formats = info.formats.orEmpty()
-        val bestAudioFormat = pickBestAudioFormat(formats)
-        val bestAudioBytes = estimateFormatBytes(bestAudioFormat, durationSec)
+        val audioFormats = formats.filter { fmt ->
+            val vcodec = fmt.vcodec?.lowercase().orEmpty()
+            val acodec = fmt.acodec?.lowercase().orEmpty()
+            (vcodec.isBlank() || vcodec == "none") && acodec.isNotBlank() && acodec != "none"
+        }
+
+        val bestM4aAudio = pickBestAudioFormat(audioFormats, preferM4a = true)
+        val bestAnyAudio = bestM4aAudio ?: pickBestAudioFormat(audioFormats, preferM4a = false)
+        val bestAudioBytes = estimateFormatBytes(bestAnyAudio, durationSec)
 
         val options = mutableListOf<MediaOption>()
 
-        // 1. MUSIC (AUDIO) OPTIONS
-        val m4aSize = when {
-            bestAudioBytes > 0L -> bestAudioBytes
-            durationSec > 0L -> (durationSec * 128_000L) / 8L
-            else -> -1L
+        // 1. MUSIC (NATIVE AUDIO STREAMS — ZERO TRANSCODING DELAY, PLAYABLE EVERYWHERE)
+        val bestAudioExt = bestAnyAudio?.ext?.lowercase().orEmpty()
+        val primaryAudioFormat = when (bestAudioExt) {
+            "mp3" -> MediaFormat.MP3
+            "ogg", "opus" -> MediaFormat.OGG
+            else -> MediaFormat.M4A
         }
-        val m4aFormatSelector = bestAudioFormat?.formatId?.let { "$it/bestaudio[ext=m4a]/bestaudio/best" }
-            ?: "bestaudio[ext=m4a]/bestaudio/best"
+        val primaryAudioKbps = bestAnyAudio?.tbr?.toDouble()?.toInt()?.takeIf { it > 0 } ?: 128
+        val primaryAudioSelector = bestAnyAudio?.formatId?.let {
+            "$it/bestaudio[ext=m4a]/bestaudio/best"
+        } ?: "bestaudio[ext=m4a]/bestaudio/best"
 
         options.add(
             MediaOption(
-                id = "ytdlp_audio_m4a_128",
+                id = "ytdlp_audio_hq",
                 mediaType = MediaType.AUDIO,
-                format = MediaFormat.M4A,
-                qualityLabel = "128K M4A",
+                format = primaryAudioFormat,
+                qualityLabel = "${primaryAudioKbps}K ${primaryAudioFormat.ext.uppercase()} (HD)",
                 downloadUrl = sourceUrl,
-                estimatedBytes = m4aSize,
+                estimatedBytes = if (bestAudioBytes > 0L) bestAudioBytes else (durationSec * primaryAudioKbps * 1000L / 8L).takeIf { durationSec > 0L } ?: -1L,
                 supportsRange = true,
                 isExtraFormat = false,
-                extractorFormatId = m4aFormatSelector,
-                audioBitrateKbps = 128
+                extractorFormatId = primaryAudioSelector,
+                audioBitrateKbps = primaryAudioKbps
             )
         )
 
-        val mp3_128Size = if (durationSec > 0L) (durationSec * 128_000L) / 8L else m4aSize
-        options.add(
-            MediaOption(
-                id = "ytdlp_audio_mp3_128",
-                mediaType = MediaType.AUDIO,
-                format = MediaFormat.MP3,
-                qualityLabel = "Classic 128K MP3",
-                downloadUrl = sourceUrl,
-                estimatedBytes = mp3_128Size,
-                supportsRange = true,
-                isExtraFormat = false,
-                extractorFormatId = "bestaudio/best",
-                audioBitrateKbps = 128
-            )
-        )
+        // Offer compact / data-saver audio option if a lower-bitrate M4A/audio stream exists
+        val lowerAudio = audioFormats
+            .filter { it.formatId != bestAnyAudio?.formatId && it.ext.equals("m4a", ignoreCase = true) }
+            .minByOrNull { it.tbr.toDouble().takeIf { b -> b > 0.0 } ?: 999.0 }
+            ?: audioFormats
+                .filter { it.formatId != bestAnyAudio?.formatId }
+                .minByOrNull { it.tbr.toDouble().takeIf { b -> b > 0.0 } ?: 999.0 }
 
-        val mp3_192Size = if (durationSec > 0L) (durationSec * 192_000L) / 8L else -1L
-        options.add(
-            MediaOption(
-                id = "ytdlp_audio_mp3_192",
-                mediaType = MediaType.AUDIO,
-                format = MediaFormat.MP3,
-                qualityLabel = "High 192K MP3",
-                downloadUrl = sourceUrl,
-                estimatedBytes = mp3_192Size,
-                supportsRange = true,
-                isExtraFormat = true,
-                extractorFormatId = "bestaudio/best",
-                audioBitrateKbps = 192
+        if (lowerAudio != null && !lowerAudio.formatId.isNullOrBlank()) {
+            val lowExt = lowerAudio.ext?.lowercase().orEmpty()
+            val lowFormat = when (lowExt) {
+                "mp3" -> MediaFormat.MP3
+                "webm", "ogg", "opus" -> MediaFormat.OGG
+                else -> MediaFormat.M4A
+            }
+            val lowKbps = lowerAudio.tbr.toDouble().toInt().takeIf { it > 0 } ?: 64
+            options.add(
+                MediaOption(
+                    id = "ytdlp_audio_saver",
+                    mediaType = MediaType.AUDIO,
+                    format = lowFormat,
+                    qualityLabel = "${lowKbps}K ${lowFormat.ext.uppercase()} (Saver)",
+                    downloadUrl = sourceUrl,
+                    estimatedBytes = estimateFormatBytes(lowerAudio, durationSec),
+                    supportsRange = true,
+                    isExtraFormat = false,
+                    extractorFormatId = "${lowerAudio.formatId}/worstaudio[ext=m4a]/bestaudio/best",
+                    audioBitrateKbps = lowKbps
+                )
             )
-        )
+        }
 
-        val mp3_320Size = if (durationSec > 0L) (durationSec * 320_000L) / 8L else -1L
-        options.add(
-            MediaOption(
-                id = "ytdlp_audio_mp3_320",
-                mediaType = MediaType.AUDIO,
-                format = MediaFormat.MP3,
-                qualityLabel = "Studio 320K MP3",
-                downloadUrl = sourceUrl,
-                estimatedBytes = mp3_320Size,
-                supportsRange = true,
-                isExtraFormat = true,
-                extractorFormatId = "bestaudio/best",
-                audioBitrateKbps = 320
-            )
-        )
-
-        // 2. VIDEO OPTIONS GROUPED BY RESOLUTION
+        // 2. VIDEO OPTIONS GROUPED BY RESOLUTION (SINGLE-STREAM OR NATIVE MEDIAMUXER MERGE)
         val videoFormats = formats.filter { fmt ->
             val vcodec = fmt.vcodec?.lowercase().orEmpty()
             val hasVideo = (vcodec.isNotBlank() && vcodec != "none") || fmt.height > 0
@@ -191,24 +173,44 @@ class YtDlpManager(private val context: Context) {
             val hasAudio = !chosen.acodec.isNullOrBlank() && !chosen.acodec.equals("none", ignoreCase = true)
             val chosenId = chosen.formatId?.takeIf { it.isNotBlank() }
 
-            val selector = when {
-                chosenId != null && hasAudio -> "$chosenId/best[height<=$height]/best"
-                chosenId != null && bestAudioFormat?.formatId != null ->
-                    "$chosenId+${bestAudioFormat.formatId}/bestvideo[height<=$height][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
-                chosenId != null ->
-                    "$chosenId+bestaudio/bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
-                else ->
-                    "bestvideo[height<=$height][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
+            val chosenIsWebm = chosen.ext.equals("webm", ignoreCase = true) ||
+                chosen.vcodec?.lowercase().orEmpty().let { it.contains("vp9") || it.contains("vp8") }
+
+            val matchingAudio = if (chosenIsWebm) {
+                pickBestAudioFormat(audioFormats, preferM4a = false)
+            } else {
+                bestM4aAudio ?: bestAnyAudio
+            }
+            val matchingAudioBytes = estimateFormatBytes(matchingAudio, durationSec)
+
+            val selector = if (hasAudio) {
+                // Progressive/muxed stream (already has audio — 1-pass direct yt-dlp download)
+                if (chosenId != null) "$chosenId/best[height<=$height][ext=mp4]/best[height<=$height]/best"
+                else "best[height<=$height][ext=mp4]/best[height<=$height]/best"
+            } else {
+                // Video-only DASH stream — download video & audio separately and merge natively via Android MediaMuxer
+                val videoSel = if (chosenId != null) {
+                    "$chosenId/bestvideo[height<=$height][ext=mp4]/bestvideo[height<=$height]"
+                } else {
+                    "bestvideo[height<=$height][ext=mp4]/bestvideo[height<=$height]"
+                }
+                val audioSel = if (matchingAudio?.formatId != null) {
+                    "${matchingAudio.formatId}/bestaudio[ext=m4a]/bestaudio"
+                } else {
+                    "bestaudio[ext=m4a]/bestaudio"
+                }
+                "$MUX_PREFIX$videoSel$MUX_SEPARATOR$audioSel"
             }
 
             val videoBytes = estimateFormatBytes(chosen, durationSec)
             val combinedBytes = when {
                 videoBytes > 0L && hasAudio -> videoBytes
-                videoBytes > 0L && bestAudioBytes > 0L -> videoBytes + bestAudioBytes
+                videoBytes > 0L && matchingAudioBytes > 0L -> videoBytes + matchingAudioBytes
                 videoBytes > 0L -> videoBytes
                 else -> -1L
             }
 
+            val outFormat = if (chosenIsWebm && !hasAudio) MediaFormat.WEBM else MediaFormat.MP4
             val label = heightToQualityLabel(height)
             val isPopular = height in setOf(360, 480, 720, 1080)
 
@@ -216,7 +218,7 @@ class YtDlpManager(private val context: Context) {
                 MediaOption(
                     id = "ytdlp_video_${height}p",
                     mediaType = MediaType.VIDEO,
-                    format = MediaFormat.MP4,
+                    format = outFormat,
                     qualityLabel = label,
                     downloadUrl = sourceUrl,
                     estimatedBytes = combinedBytes,
@@ -227,7 +229,7 @@ class YtDlpManager(private val context: Context) {
             )
         }
 
-        // If a platform (e.g., TikTok/Reels/Shorts/FB) has formats without height buckets, add Best Quality MP4
+        // Fallback for platforms (TikTok, Reels, FB, Pinterest, X) without height buckets
         if (videoOptions.isEmpty()) {
             val fallbackSize = when {
                 info.fileSize > 0L -> info.fileSize
@@ -244,13 +246,11 @@ class YtDlpManager(private val context: Context) {
                     estimatedBytes = fallbackSize,
                     supportsRange = true,
                     isExtraFormat = false,
-                    extractorFormatId = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best"
+                    extractorFormatId = "best[ext=mp4]/best"
                 )
             )
         } else if (videoOptions.none { !it.isExtraFormat }) {
-            // Ensure at least the top 2 available resolutions are visible immediately
-            val promoted = videoOptions.takeLast(2).map { it.copy(isExtraFormat = false) }
-            val promotedIds = promoted.map { it.id }.toSet()
+            val promotedIds = videoOptions.takeLast(2).map { it.id }.toSet()
             val updated = videoOptions.map { opt ->
                 if (opt.id in promotedIds) opt.copy(isExtraFormat = false) else opt
             }
@@ -279,15 +279,18 @@ class YtDlpManager(private val context: Context) {
         )
     }
 
-    private fun pickBestAudioFormat(formats: List<VideoFormat>): VideoFormat? {
-        val audioOnly = formats.filter { fmt ->
-            val vcodec = fmt.vcodec?.lowercase().orEmpty()
-            val acodec = fmt.acodec?.lowercase().orEmpty()
-            (vcodec.isBlank() || vcodec == "none") && acodec.isNotBlank() && acodec != "none"
-        }
-        if (audioOnly.isEmpty()) return null
-        return audioOnly.sortedWith(
-            compareByDescending<VideoFormat> { it.ext.equals("m4a", ignoreCase = true) }
+    private fun pickBestAudioFormat(formats: List<VideoFormat>, preferM4a: Boolean): VideoFormat? {
+        if (formats.isEmpty()) return null
+        return formats.sortedWith(
+            compareByDescending<VideoFormat> {
+                if (preferM4a) {
+                    it.ext.equals("m4a", ignoreCase = true) ||
+                        it.acodec?.lowercase().orEmpty().startsWith("mp4a")
+                } else {
+                    it.ext.equals("webm", ignoreCase = true) ||
+                        it.acodec?.lowercase().orEmpty().contains("opus")
+                }
+            }
                 .thenByDescending { it.tbr.toDouble() }
                 .thenByDescending { maxOf(it.fileSize, it.fileSizeApproximate) }
         ).firstOrNull()
@@ -354,5 +357,7 @@ class YtDlpManager(private val context: Context) {
 
     companion object {
         private const val TAG = "YtDlpManager"
+        const val MUX_PREFIX = "MUX|"
+        const val MUX_SEPARATOR = "||"
     }
 }
