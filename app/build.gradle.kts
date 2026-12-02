@@ -69,6 +69,11 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
+  }
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
@@ -128,6 +133,8 @@ dependencies {
   implementation(libs.androidx.fragment)
   implementation(libs.play.app.update.ktx)
   implementation(libs.play.review.ktx)
+  implementation(libs.youtubedl.library)
+  implementation(libs.youtubedl.ffmpeg)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

@@ -11,14 +11,14 @@
 
     <!-- Home Screen -->
     <string name="home_hero_title">Paste a media link</string>
-    <string name="home_hero_subtitle">Analyze direct video &amp; audio URLs or share links from other apps</string>
-    <string name="url_input_hint">https://example.com/video.mp4</string>
+    <string name="home_hero_subtitle">Paste or share any video &amp; audio link from YouTube, Facebook, Instagram, TikTok, and more</string>
+    <string name="url_input_hint">https://youtube.com/watch?v=... or direct URL</string>
     <string name="action_paste">Paste</string>
     <string name="action_clear">Clear</string>
     <string name="action_analyze">Analyze Link</string>
     <string name="action_analyzing">Analyzing…</string>
-    <string name="supported_platforms_title">Platform Recognition</string>
-    <string name="supported_platforms_note">Direct URLs &amp; authorized sources download natively; DRM-protected sites show compliance notice.</string>
+    <string name="supported_platforms_title">Supported Platforms</string>
+    <string name="supported_platforms_note">Download HD video (MP4) or audio (MP3 / M4A) from YouTube, Facebook, Instagram, TikTok, X, Reddit, Vimeo, and direct links.</string>
     <string name="sample_links_title">Try Verified Sample Media</string>
     <string name="sample_links_subtitle">Public-domain &amp; Creative Commons files to test downloads immediately</string>
     <string name="recent_downloads_title">Recent Downloads</string>

@@ -11,14 +11,14 @@
 
     <!-- Home Screen -->
     <string name="home_hero_title">মিডিয়া লিংক পেস্ট করুন</string>
-    <string name="home_hero_subtitle">সরাসরি ভিডিও ও অডিও লিংক বিশ্লেষণ করুন অথবা অন্য অ্যাপ থেকে শেয়ার করুন</string>
-    <string name="url_input_hint">https://example.com/video.mp4</string>
+    <string name="home_hero_subtitle">YouTube, Facebook, Instagram, TikTok বা যেকোনো ভিডিও ও অডিও লিংক পেস্ট বা শেয়ার করুন</string>
+    <string name="url_input_hint">https://youtube.com/watch?v=... বা সরাসরি লিংক</string>
     <string name="action_paste">পেস্ট</string>
     <string name="action_clear">মুছুন</string>
     <string name="action_analyze">লিংক বিশ্লেষণ করুন</string>
     <string name="action_analyzing">বিশ্লেষণ চলছে…</string>
-    <string name="supported_platforms_title">প্ল্যাটফর্ম শনাক্তকরণ</string>
-    <string name="supported_platforms_note">সরাসরি লিংক ও অনুমোদিত উৎস স্বাভাবিকভাবে ডাউনলোড হয়; DRM-সুরক্ষিত সাইটে নীতিমালা বার্তা দেখানো হয়।</string>
+    <string name="supported_platforms_title">সমর্থিত প্ল্যাটফর্ম</string>
+    <string name="supported_platforms_note">YouTube, Facebook, Instagram, TikTok, X, Reddit, Vimeo এবং সরাসরি লিংক থেকে HD ভিডিও (MP4) ও অডিও (MP3 / M4A) ডাউনলোড করুন।</string>
     <string name="sample_links_title">পরীক্ষামূলক মিডিয়া লিংক</string>
     <string name="sample_links_subtitle">ডাউনলোড ইঞ্জিন তাৎক্ষণিক পরীক্ষা করতে পাবলিক ডোমেইন ফাইল ব্যবহার করুন</string>
     <string name="recent_downloads_title">সাম্প্রতিক ডাউনলোড</string>

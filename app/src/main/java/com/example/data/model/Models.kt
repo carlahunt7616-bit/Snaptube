@@ -106,7 +106,9 @@ data class MediaOption(
     val downloadUrl: String,
     val estimatedBytes: Long = -1L,
     val supportsRange: Boolean = false,
-    val isExtraFormat: Boolean = false
+    val isExtraFormat: Boolean = false,
+    val extractorFormatId: String? = null,
+    val audioBitrateKbps: Int? = null
 )
 
 data class AnalyzedMedia(

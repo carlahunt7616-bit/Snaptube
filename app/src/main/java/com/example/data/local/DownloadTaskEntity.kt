@@ -27,6 +27,8 @@ data class DownloadTaskEntity(
     val localUri: String? = null,
     val supportsResume: Boolean = false,
     val errorMessage: String? = null,
+    val extractorFormatId: String? = null,
+    val audioBitrateKbps: Int? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null
 ) {

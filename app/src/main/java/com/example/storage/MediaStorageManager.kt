@@ -26,6 +26,19 @@ class MediaStorageManager(private val context: Context) {
 
     fun getPartialFile(taskId: Long): File = File(getPartialDir(), "task_$taskId.part")
 
+    fun getYtDlpTempDir(taskId: Long): File {
+        val dir = File(getPartialDir(), "ytdlp_task_$taskId")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun cleanupYtDlpTempDir(taskId: Long) {
+        val dir = File(getPartialDir(), "ytdlp_task_$taskId")
+        if (dir.exists()) {
+            dir.deleteRecursively()
+        }
+    }
+
     suspend fun saveCompletedFile(
         sourcePartFile: File,
         fileName: String,

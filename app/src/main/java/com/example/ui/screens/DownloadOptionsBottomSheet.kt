@@ -256,10 +256,14 @@ private fun ErrorAnalysisView(
             ) {
                 OutlinedButton(
                     onClick = onClose,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).height(52.dp),
                     shape = RoundedCornerShape(50)
                 ) {
-                    Text(stringResource(R.string.action_close))
+                    Text(
+                        text = stringResource(R.string.action_close),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 GradientPrimaryButton(
                     text = stringResource(R.string.action_retry),
@@ -381,10 +385,14 @@ private fun UnsupportedSourceCard(
             ) {
                 OutlinedButton(
                     onClick = onClose,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).height(52.dp),
                     shape = RoundedCornerShape(50)
                 ) {
-                    Text(stringResource(R.string.action_close))
+                    Text(
+                        text = stringResource(R.string.action_close),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 if (onOpenApp != null) {
                     GradientPrimaryButton(

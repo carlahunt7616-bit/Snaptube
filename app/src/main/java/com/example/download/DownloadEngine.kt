@@ -3,15 +3,20 @@ package com.example.download
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import com.example.analyzer.YtDlpManager
 import com.example.data.local.DownloadRepository
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.local.SettingsRepository
 import com.example.data.model.AnalyzedMedia
 import com.example.data.model.DownloadStatus
 import com.example.data.model.FormatUtils
+import com.example.data.model.MediaFormat
 import com.example.data.model.MediaOption
+import com.example.data.model.MediaType
 import com.example.notification.NotificationHelper
 import com.example.storage.MediaStorageManager
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,9 +30,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 sealed class EnqueueResult {
     data class Enqueued(val taskId: Long) : EnqueueResult()
@@ -38,6 +45,7 @@ sealed class EnqueueResult {
 class DownloadEngine(
     private val context: Context,
     private val okHttpClient: OkHttpClient,
+    private val ytDlpManager: YtDlpManager,
     private val downloadRepository: DownloadRepository,
     private val settingsRepository: SettingsRepository,
     private val storageManager: MediaStorageManager,
@@ -47,6 +55,7 @@ class DownloadEngine(
     private val schedulerMutex = Mutex()
     private val activeJobs = ConcurrentHashMap<Long, Job>()
     private val activeTaskSnapshots = ConcurrentHashMap<Long, DownloadTaskEntity>()
+    private val activeYtDlpProcessIds = ConcurrentHashMap<Long, String>()
     private val pausedFlags = ConcurrentHashMap<Long, Boolean>()
     private val canceledFlags = ConcurrentHashMap<Long, Boolean>()
 
@@ -58,7 +67,7 @@ class DownloadEngine(
             val staleDownloading = downloadRepository.getDownloadingTasks()
             for (task in staleDownloading) {
                 val partFile = storageManager.getPartialFile(task.id)
-                if (partFile.exists() && partFile.length() > 0L && task.supportsResume) {
+                if ((partFile.exists() && partFile.length() > 0L && task.supportsResume) || task.extractorFormatId != null) {
                     downloadRepository.updateStatus(task.id, DownloadStatus.PAUSED.key, null)
                 } else {
                     downloadRepository.updateStatus(
@@ -98,6 +107,8 @@ class DownloadEngine(
             downloadedBytes = 0L,
             status = DownloadStatus.QUEUED.key,
             supportsResume = option.supportsRange,
+            extractorFormatId = option.extractorFormatId,
+            audioBitrateKbps = option.audioBitrateKbps,
             createdAt = System.currentTimeMillis()
         )
         val taskId = downloadRepository.insert(entity)
@@ -107,6 +118,7 @@ class DownloadEngine(
 
     fun pauseDownload(taskId: Long) {
         pausedFlags[taskId] = true
+        destroyYtDlpProcess(taskId)
         activeJobs[taskId]?.cancel()
         scope.launch {
             downloadRepository.updateStatus(taskId, DownloadStatus.PAUSED.key, null)
@@ -150,9 +162,11 @@ class DownloadEngine(
 
     fun cancelDownload(taskId: Long) {
         canceledFlags[taskId] = true
+        destroyYtDlpProcess(taskId)
         activeJobs[taskId]?.cancel()
         scope.launch {
             storageManager.getPartialFile(taskId).delete()
+            storageManager.cleanupYtDlpTempDir(taskId)
             activeTaskSnapshots.remove(taskId)
             downloadRepository.deleteById(taskId)
             refreshServiceNotification()
@@ -166,6 +180,11 @@ class DownloadEngine(
 
     fun getPrimaryActiveTask(): DownloadTaskEntity? =
         activeTaskSnapshots.values.minByOrNull { it.createdAt }
+
+    private fun destroyYtDlpProcess(taskId: Long) {
+        val pid = activeYtDlpProcessIds.remove(taskId) ?: return
+        runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
+    }
 
     private suspend fun scheduleNext() {
         schedulerMutex.withLock {
@@ -204,23 +223,37 @@ class DownloadEngine(
 
         val job = scope.launch {
             try {
-                executeRealDownload(initialTask)
+                if (!initialTask.extractorFormatId.isNullOrBlank()) {
+                    executeYtDlpDownload(initialTask)
+                } else {
+                    executeDirectDownload(initialTask)
+                }
             } catch (ce: CancellationException) {
                 if (canceledFlags.remove(taskId) == true) {
                     storageManager.getPartialFile(taskId).delete()
+                    storageManager.cleanupYtDlpTempDir(taskId)
                 } else if (pausedFlags.remove(taskId) == true) {
                     downloadRepository.updateStatus(taskId, DownloadStatus.PAUSED.key, null)
                 }
                 throw ce
             } catch (e: Exception) {
-                val message = e.message?.take(140) ?: "Network error during download"
-                downloadRepository.updateStatus(taskId, DownloadStatus.FAILED.key, message)
-                val settings = settingsRepository.getSnapshot()
-                if (settings.notificationsEnabled) {
-                    val latest = downloadRepository.getById(taskId) ?: initialTask
-                    notificationHelper.showDownloadFailedNotification(latest, message)
+                // If process threw because user paused or canceled, handle cleanly without error alert
+                if (canceledFlags.remove(taskId) == true) {
+                    storageManager.getPartialFile(taskId).delete()
+                    storageManager.cleanupYtDlpTempDir(taskId)
+                } else if (pausedFlags.remove(taskId) == true) {
+                    downloadRepository.updateStatus(taskId, DownloadStatus.PAUSED.key, null)
+                } else {
+                    val cleanMsg = extractFriendlyError(e.message)
+                    downloadRepository.updateStatus(taskId, DownloadStatus.FAILED.key, cleanMsg)
+                    val settings = settingsRepository.getSnapshot()
+                    if (settings.notificationsEnabled) {
+                        val latest = downloadRepository.getById(taskId) ?: initialTask
+                        notificationHelper.showDownloadFailedNotification(latest, cleanMsg)
+                    }
                 }
             } finally {
+                activeYtDlpProcessIds.remove(taskId)
                 activeJobs.remove(taskId)
                 activeTaskSnapshots.remove(taskId)
                 _activeCount.value = activeJobs.size
@@ -231,7 +264,167 @@ class DownloadEngine(
         activeJobs[taskId] = job
     }
 
-    private suspend fun executeRealDownload(task: DownloadTaskEntity) {
+    private suspend fun executeYtDlpDownload(task: DownloadTaskEntity) {
+        if (!ytDlpManager.ensureInitialized()) {
+            throw IOException("Media download engine failed to initialize")
+        }
+
+        val tempDir = storageManager.getYtDlpTempDir(task.id)
+        val outputTemplate = File(tempDir, "media.%(ext)s").absolutePath
+        val processId = "snaptube_task_${task.id}"
+        activeYtDlpProcessIds[task.id] = processId
+
+        val request = YoutubeDLRequest(task.sourceUrl).apply {
+            addOption("--no-playlist")
+            addOption("--no-mtime")
+            addOption("--continue")
+            addOption("--newline")
+            addOption("--socket-timeout", "20")
+            addOption("-o", outputTemplate)
+
+            if (task.mediaTypeEnum == MediaType.AUDIO) {
+                addOption("-f", task.extractorFormatId ?: "bestaudio/best")
+                addOption("-x")
+                if (task.formatExt.equals("mp3", ignoreCase = true)) {
+                    addOption("--audio-format", "mp3")
+                    val kbps = (task.audioBitrateKbps ?: 128).coerceIn(64, 320)
+                    addOption("--audio-quality", "${kbps}K")
+                } else {
+                    addOption("--audio-format", "m4a")
+                }
+            } else {
+                addOption("-f", task.extractorFormatId ?: "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best")
+                addOption("--merge-output-format", "mp4")
+            }
+        }
+
+        val initialTotal = task.totalBytes.takeIf { it > 0L } ?: -1L
+        downloadRepository.updateProgress(
+            id = task.id,
+            downloadedBytes = task.downloadedBytes,
+            totalBytes = initialTotal,
+            speedBytesPerSec = 0L,
+            etaSeconds = -1L,
+            status = DownloadStatus.DOWNLOADING.key,
+            supportsResume = true
+        )
+        activeTaskSnapshots[task.id] = task.copy(status = DownloadStatus.DOWNLOADING.key)
+        refreshServiceNotification()
+
+        val lastEmitMs = AtomicLong(0L)
+        val knownTotalBytes = AtomicLong(initialTotal)
+        val lastSpeedBytes = AtomicLong(0L)
+
+        YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+            if (pausedFlags[task.id] == true || canceledFlags[task.id] == true) {
+                return@execute
+            }
+            val now = System.currentTimeMillis()
+            val parsedSize = parseSizeFromYtDlpLine(line)
+            if (parsedSize > 0L) {
+                knownTotalBytes.set(parsedSize)
+            }
+            val parsedSpeed = parseSpeedFromYtDlpLine(line)
+            if (parsedSpeed > 0L) {
+                lastSpeedBytes.set(parsedSpeed)
+            }
+
+            if (now - lastEmitMs.get() >= PROGRESS_THROTTLE_MS || progress >= 99.5f) {
+                lastEmitMs.set(now)
+                val pct = progress.coerceIn(0f, 100f)
+                val effectiveTotal = knownTotalBytes.get().let { if (it > 0L) it else 100L }
+                val effectiveDownloaded = if (knownTotalBytes.get() > 0L) {
+                    ((pct / 100.0) * effectiveTotal).toLong().coerceIn(0L, effectiveTotal)
+                } else {
+                    pct.toLong()
+                }
+                val speed = lastSpeedBytes.get()
+                val eta = etaInSeconds.takeIf { it >= 0L } ?: -1L
+
+                val snapshot = task.copy(
+                    downloadedBytes = effectiveDownloaded,
+                    totalBytes = effectiveTotal,
+                    speedBytesPerSec = speed,
+                    etaSeconds = eta,
+                    status = DownloadStatus.DOWNLOADING.key,
+                    supportsResume = true
+                )
+                activeTaskSnapshots[task.id] = snapshot
+                refreshServiceNotification()
+
+                scope.launch {
+                    downloadRepository.updateProgress(
+                        id = task.id,
+                        downloadedBytes = effectiveDownloaded,
+                        totalBytes = effectiveTotal,
+                        speedBytesPerSec = speed,
+                        etaSeconds = eta,
+                        status = DownloadStatus.DOWNLOADING.key,
+                        supportsResume = true
+                    )
+                }
+            }
+        }
+
+        if (pausedFlags[task.id] == true || canceledFlags[task.id] == true) {
+            throw CancellationException("Download paused or canceled")
+        }
+
+        val producedFile = findCompletedYtDlpOutput(tempDir, task.formatExt)
+            ?: throw IOException("Downloaded file could not be located after processing")
+
+        val actualExt = producedFile.extension.lowercase().ifBlank { task.formatExt }
+        val actualFormat = MediaFormat.fromExtension(actualExt)
+        val finalFileName = FormatUtils.sanitizeFileName(task.title, actualFormat.ext)
+        val finalSize = producedFile.length().coerceAtLeast(0L)
+
+        val settings = settingsRepository.getSnapshot()
+        val saved = storageManager.saveCompletedFile(
+            sourcePartFile = producedFile,
+            fileName = finalFileName,
+            format = actualFormat,
+            safTreeUriString = settings.downloadFolderUri
+        ).getOrThrow()
+
+        storageManager.cleanupYtDlpTempDir(task.id)
+
+        val completedAt = System.currentTimeMillis()
+        downloadRepository.markCompleted(
+            id = task.id,
+            finalSize = finalSize,
+            localUri = saved.first,
+            fileName = saved.second,
+            completedAt = completedAt
+        )
+
+        if (settings.notificationsEnabled) {
+            val completedTask = task.copy(
+                status = DownloadStatus.COMPLETED.key,
+                downloadedBytes = finalSize,
+                totalBytes = finalSize,
+                localUri = saved.first,
+                fileName = saved.second,
+                formatExt = actualFormat.ext,
+                completedAt = completedAt
+            )
+            notificationHelper.showDownloadCompletedNotification(completedTask)
+        }
+    }
+
+    private fun findCompletedYtDlpOutput(tempDir: File, preferredExt: String): File? {
+        val files = tempDir.listFiles()?.filter { file ->
+            file.isFile &&
+                file.length() > 0L &&
+                !file.name.endsWith(".part", ignoreCase = true) &&
+                !file.name.endsWith(".ytdl", ignoreCase = true) &&
+                !file.name.endsWith(".temp", ignoreCase = true)
+        }.orEmpty()
+        if (files.isEmpty()) return null
+        return files.firstOrNull { it.extension.equals(preferredExt, ignoreCase = true) }
+            ?: files.maxByOrNull { it.length() }
+    }
+
+    private suspend fun executeDirectDownload(task: DownloadTaskEntity) {
         val partFile = storageManager.getPartialFile(task.id)
         var existingBytes = if (partFile.exists()) partFile.length() else 0L
 
@@ -250,7 +443,6 @@ class DownloadEngine(
         call.execute().use { response ->
             if (!response.isSuccessful && response.code != 206) {
                 if (response.code == 416 && existingBytes > 0L) {
-                    // Partial file mismatch; reset and restart cleanly
                     partFile.delete()
                     existingBytes = 0L
                 }
@@ -259,7 +451,6 @@ class DownloadEngine(
 
             val isResumed = response.code == 206 && existingBytes > 0L
             if (!isResumed && existingBytes > 0L) {
-                // Server ignored Range header; start fresh from byte 0
                 partFile.delete()
                 existingBytes = 0L
             }
@@ -350,7 +541,6 @@ class DownloadEngine(
                 }
             }
 
-            // Finalize into MediaStore or user-selected SAF folder
             val settings = settingsRepository.getSnapshot()
             val saved = storageManager.saveCompletedFile(
                 sourcePartFile = partFile,
@@ -383,6 +573,35 @@ class DownloadEngine(
         }
     }
 
+    private fun parseSizeFromYtDlpLine(line: String): Long {
+        val match = YTDLP_SIZE_REGEX.find(line) ?: return -1L
+        val value = match.groupValues[1].toDoubleOrNull() ?: return -1L
+        return convertUnitToBytes(value, match.groupValues[2])
+    }
+
+    private fun parseSpeedFromYtDlpLine(line: String): Long {
+        val match = YTDLP_SPEED_REGEX.find(line) ?: return -1L
+        val value = match.groupValues[1].toDoubleOrNull() ?: return -1L
+        return convertUnitToBytes(value, match.groupValues[2])
+    }
+
+    private fun convertUnitToBytes(value: Double, unit: String): Long = when (unit.lowercase()) {
+        "b" -> value.toLong()
+        "kb", "kib" -> (value * 1024.0).toLong()
+        "mb", "mib" -> (value * 1024.0 * 1024.0).toLong()
+        "gb", "gib" -> (value * 1024.0 * 1024.0 * 1024.0).toLong()
+        else -> value.toLong()
+    }
+
+    private fun extractFriendlyError(raw: String?): String {
+        if (raw.isNullOrBlank()) return "Network error during download"
+        val errLine = raw.lineSequence()
+            .firstOrNull { it.contains("ERROR:", ignoreCase = true) }
+            ?.substringAfter("ERROR:")
+            ?.trim()
+        return (errLine ?: raw).take(140)
+    }
+
     private fun refreshServiceNotification() {
         val count = activeJobs.size
         if (count > 0) {
@@ -400,5 +619,7 @@ class DownloadEngine(
 
     companion object {
         private const val PROGRESS_THROTTLE_MS = 400L
+        private val YTDLP_SIZE_REGEX = Regex("""of\s+~?(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|GB|MB|KB|B)""", RegexOption.IGNORE_CASE)
+        private val YTDLP_SPEED_REGEX = Regex("""at\s+(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|GB|MB|KB|B)/s""", RegexOption.IGNORE_CASE)
     }
 }

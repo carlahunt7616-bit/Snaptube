@@ -11,16 +11,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
-import java.net.URLEncoder
-
-interface PlatformHandler {
-    val platform: PlatformType
-    fun matches(host: String): Boolean
-    suspend fun analyze(url: String, client: OkHttpClient): AnalyzedMedia
-}
 
 object SampleMediaCatalog {
     val items: List<SampleMediaItem> = listOf(
@@ -48,34 +40,10 @@ object SampleMediaCatalog {
     )
 }
 
-class MediaLinkAnalyzer(private val okHttpClient: OkHttpClient) {
-
-    private val restrictedHandlers: List<PlatformHandler> = listOf(
-        RestrictedSocialPlatformHandler(
-            platform = PlatformType.YOUTUBE,
-            oEmbedEndpoint = "https://www.youtube.com/oembed?format=json&url="
-        ),
-        RestrictedSocialPlatformHandler(platform = PlatformType.FACEBOOK),
-        RestrictedSocialPlatformHandler(platform = PlatformType.INSTAGRAM),
-        RestrictedSocialPlatformHandler(
-            platform = PlatformType.TIKTOK,
-            oEmbedEndpoint = "https://www.tiktok.com/oembed?url="
-        ),
-        RestrictedSocialPlatformHandler(platform = PlatformType.X_TWITTER),
-        RestrictedSocialPlatformHandler(platform = PlatformType.PINTEREST),
-        RestrictedSocialPlatformHandler(
-            platform = PlatformType.REDDIT,
-            oEmbedEndpoint = "https://www.reddit.com/oembed?url="
-        ),
-        RestrictedSocialPlatformHandler(
-            platform = PlatformType.VIMEO,
-            oEmbedEndpoint = "https://vimeo.com/api/oembed.json?url="
-        ),
-        RestrictedSocialPlatformHandler(
-            platform = PlatformType.DAILYMOTION,
-            oEmbedEndpoint = "https://www.dailymotion.com/services/oembed?format=json&url="
-        )
-    )
+class MediaLinkAnalyzer(
+    private val okHttpClient: OkHttpClient,
+    private val ytDlpManager: YtDlpManager? = null
+) {
 
     fun detectPlatform(url: String): PlatformType {
         val host = runCatching { URI(url.trim()).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -90,38 +58,45 @@ class MediaLinkAnalyzer(private val okHttpClient: OkHttpClient) {
     suspend fun analyze(rawUrl: String): Result<AnalyzedMedia> = withContext(Dispatchers.IO) {
         val cleanUrl = FormatUtils.extractFirstHttpUrl(rawUrl) ?: rawUrl.trim()
         if (!FormatUtils.isValidHttpUrl(cleanUrl)) {
-            return@withContext Result.failure(IllegalArgumentException("Please enter a valid http:// or https:// media URL."))
+            return@withContext Result.failure(
+                IllegalArgumentException("Please enter a valid http:// or https:// media URL.")
+            )
         }
 
-        val host = runCatching { URI(cleanUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+        val detectedPlatform = detectPlatform(cleanUrl)
 
-        // Check if this is a direct media file URL first (even on CDN subdomains)
+        // 1. Fast direct media file probe (handles .mp4, .mp3, .m4a, .webm, etc. in ~200ms)
         val probe = probeDirectMedia(cleanUrl)
         if (probe != null && probe.isDirectMedia) {
-            return@withContext Result.success(buildDirectAnalyzedMedia(cleanUrl, detectPlatform(cleanUrl), probe))
+            return@withContext Result.success(buildDirectAnalyzedMedia(cleanUrl, detectedPlatform, probe))
         }
 
-        // Check modular platform handlers for known social/video platforms
-        val matchedHandler = restrictedHandlers.firstOrNull { it.matches(host) }
-        if (matchedHandler != null) {
-            return@withContext Result.success(matchedHandler.analyze(cleanUrl, okHttpClient))
+        // 2. Universal yt-dlp extractor for YouTube, Facebook, Instagram, TikTok, X, Reddit, Vimeo, Dailymotion & 1000+ sites
+        var ytDlpError: String? = null
+        if (ytDlpManager != null) {
+            val extracted = ytDlpManager.extractMedia(cleanUrl, detectedPlatform)
+            if (extracted.isSuccess) {
+                return@withContext extracted
+            } else {
+                ytDlpError = extracted.exceptionOrNull()?.message
+            }
         }
 
-        // For general open-access web pages, inspect public HTML OpenGraph / <video> / <audio> tags
-        val openPageMedia = inspectOpenHtmlPage(cleanUrl)
+        // 3. Fallback: inspect open HTML page OpenGraph / <video> / <audio> / JSON-LD tags
+        val openPageMedia = inspectOpenHtmlPage(cleanUrl, detectedPlatform)
         if (openPageMedia != null) {
             return@withContext Result.success(openPageMedia)
         }
 
-        Result.success(
-            AnalyzedMedia(
-                sourceUrl = cleanUrl,
-                platform = PlatformType.DIRECT,
-                title = inferTitleFromUrl(cleanUrl),
-                isSupportedForDownload = false,
-                unsupportedReason = "No direct downloadable video or audio stream was found at this URL. Paste a direct media file URL (.mp4, .mp3, .m4a, .webm) or an authorized open-access media page."
-            )
-        )
+        val friendlyReason = ytDlpError
+            ?.lineSequence()
+            ?.firstOrNull { it.contains("ERROR:", ignoreCase = true) }
+            ?.substringAfter("ERROR:")
+            ?.trim()
+            ?.take(200)
+            ?: "No downloadable video or audio stream was found at this URL. Check that the link is public and try again."
+
+        Result.failure(IllegalStateException(friendlyReason))
     }
 
     private data class DirectProbeResult(
@@ -134,7 +109,6 @@ class MediaLinkAnalyzer(private val okHttpClient: OkHttpClient) {
     )
 
     private fun probeDirectMedia(url: String): DirectProbeResult? {
-        // Try lightweight HEAD first
         val headResult = runCatching {
             val req = Request.Builder()
                 .url(url)
@@ -149,7 +123,11 @@ class MediaLinkAnalyzer(private val okHttpClient: OkHttpClient) {
 
         if (headResult != null && headResult.isDirectMedia) return headResult
 
-        // Fallback tiny byte-range GET (bytes=0-0) for servers rejecting HEAD
+        // Only run Range GET probe if URL already looks like a direct media file (avoid downloading HTML pages twice)
+        val pathLower = url.substringBefore('?').lowercase()
+        val looksDirect = MEDIA_EXTENSIONS.any { pathLower.endsWith(".$it") }
+        if (!looksDirect) return null
+
         return runCatching {
             val req = Request.Builder()
                 .url(url)
@@ -243,7 +221,7 @@ class MediaLinkAnalyzer(private val okHttpClient: OkHttpClient) {
         )
     }
 
-    private fun inspectOpenHtmlPage(url: String): AnalyzedMedia? {
+    private fun inspectOpenHtmlPage(url: String, platform: PlatformType): AnalyzedMedia? {
         val html = runCatching {
             val req = Request.Builder()
                 .url(url)
@@ -314,7 +292,9 @@ class MediaLinkAnalyzer(private val okHttpClient: OkHttpClient) {
             if (!probed.isDirectMedia) continue
             if (!seenFinalUrls.add(probed.finalUrl)) continue
             val isAudio = probed.contentType.startsWith("audio/") ||
-                candidate.substringBefore('?').lowercase().let { it.endsWith(".mp3") || it.endsWith(".m4a") || it.endsWith(".ogg") || it.endsWith(".aac") }
+                candidate.substringBefore('?').lowercase().let {
+                    it.endsWith(".mp3") || it.endsWith(".m4a") || it.endsWith(".ogg") || it.endsWith(".aac")
+                }
             val ext = candidate.substringBefore('?').substringAfterLast('.', "").lowercase()
             val format = if (ext in MEDIA_EXTENSIONS) MediaFormat.fromExtension(ext) else MediaFormat.fromMime(probed.contentType)
             if (primarySize < 0L && probed.contentLength > 0L) {
@@ -338,7 +318,7 @@ class MediaLinkAnalyzer(private val okHttpClient: OkHttpClient) {
 
         return AnalyzedMedia(
             sourceUrl = url,
-            platform = PlatformType.DIRECT,
+            platform = platform,
             title = decodeHtmlEntities(title).take(120),
             thumbnailUrl = thumbnail,
             durationLabel = null,
@@ -346,51 +326,6 @@ class MediaLinkAnalyzer(private val okHttpClient: OkHttpClient) {
             options = verifiedOptions,
             isSupportedForDownload = true
         )
-    }
-
-    private class RestrictedSocialPlatformHandler(
-        override val platform: PlatformType,
-        private val oEmbedEndpoint: String? = null
-    ) : PlatformHandler {
-
-        override fun matches(host: String): Boolean =
-            platform.hosts.any { h -> host == h || host.endsWith(".$h") }
-
-        override suspend fun analyze(url: String, client: OkHttpClient): AnalyzedMedia {
-            var title: String? = null
-            var thumbnail: String? = null
-
-            // Attempt polite public oEmbed metadata inspection where offered officially
-            if (oEmbedEndpoint != null) {
-                runCatching {
-                    val encoded = URLEncoder.encode(url, "UTF-8")
-                    val req = Request.Builder()
-                        .url(oEmbedEndpoint + encoded)
-                        .header("User-Agent", USER_AGENT)
-                        .build()
-                    client.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            val body = resp.body?.string().orEmpty()
-                            val json = JSONObject(body)
-                            title = json.optString("title").takeIf { it.isNotBlank() }
-                            thumbnail = json.optString("thumbnail_url").takeIf { it.isNotBlank() }
-                        }
-                    }
-                }
-            }
-
-            return AnalyzedMedia(
-                sourceUrl = url,
-                platform = platform,
-                title = title ?: "${platform.displayName} Media Link",
-                thumbnailUrl = thumbnail,
-                durationLabel = null,
-                primarySizeBytes = -1L,
-                options = emptyList(),
-                isSupportedForDownload = false,
-                unsupportedReason = "${platform.displayName} does not provide an authorized public download API for third-party apps. SnapTube respects DRM, copyright, and platform terms and will not bypass access restrictions."
-            )
-        }
     }
 
     private fun extractMeta(html: String, property: String): String? {
